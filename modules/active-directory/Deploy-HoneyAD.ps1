@@ -41,11 +41,48 @@ Import-Module ActiveDirectory
 if (-not $StatePath) { $StatePath = Join-Path (Split-Path -Parent (Resolve-Path $ConfigPath)) 'ad-deployed.json' }
 $config = Get-Content -Raw -Path $ConfigPath | ConvertFrom-Json
 
-function New-RandomPassword([int]$Length = 64) {
-    $chars = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+'
+$script:PasswordAlphabet = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+'
+
+function Get-RandomCharArray([int]$Length) {
+    # Cryptographically random characters drawn from $script:PasswordAlphabet.
+    # Returns a char[]; callers clear it once they have consumed it.
     $bytes = New-Object byte[] $Length
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $chars = New-Object char[] $Length
+    try {
+        for ($i = 0; $i -lt $Length; $i++) {
+            $chars[$i] = $script:PasswordAlphabet[$bytes[$i] % $script:PasswordAlphabet.Length]
+        }
+    } finally {
+        [array]::Clear($bytes, 0, $bytes.Length)
+    }
+    return ,$chars
+}
+
+function New-RandomPasswordSecureString([int]$Length = 64) {
+    # Appends straight into a SecureString, so the account password is never
+    # materialised as a plaintext System.String (which stays readable on the
+    # managed heap until a GC pass, and is why PSScriptAnalyzer rejects the
+    # plain-text-to-SecureString conversion). Nothing needs these passwords back:
+    # the decoy accounts exist to be attacked, never signed into.
+    $chars = Get-RandomCharArray -Length $Length
+    try {
+        $secure = New-Object System.Security.SecureString
+        foreach ($c in $chars) { $secure.AppendChar($c) }
+        $secure.MakeReadOnly()
+        return $secure
+    } finally {
+        [array]::Clear($chars, 0, $chars.Length)
+    }
+}
+
+function New-RandomLureString([int]$Length = 20) {
+    # Only for ms-Mcs-AdmPwd, which legacy LAPS defines as a clear-text attribute,
+    # so this value has to be a String. It is bait meant to be read by whoever is
+    # enumerating LAPS, not a credential that opens anything.
+    $chars = Get-RandomCharArray -Length $Length
+    try { return (-join $chars) } finally { [array]::Clear($chars, 0, $chars.Length) }
 }
 
 function Get-SchemaGuid([string]$LdapDisplayName) {
@@ -86,7 +123,7 @@ foreach ($svc in $config.service_accounts) {
         continue
     }
     if ($PSCmdlet.ShouldProcess($sam, 'Create honey service account with SPN')) {
-        $pw = ConvertTo-SecureString (New-RandomPassword 64) -AsPlainText -Force
+        $pw = New-RandomPasswordSecureString -Length 64
         New-ADUser -Name $svc.display_name -SamAccountName $sam -Path $svc.ou -AccountPassword $pw `
             -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true `
             -Description $svc.description
@@ -108,7 +145,7 @@ foreach ($adm in $config.admins) {
         continue
     }
     if ($PSCmdlet.ShouldProcess($sam, 'Create honey admin account')) {
-        $pw = ConvertTo-SecureString (New-RandomPassword 64) -AsPlainText -Force
+        $pw = New-RandomPasswordSecureString -Length 64
         New-ADUser -Name $adm.display_name -SamAccountName $sam -DisplayName $adm.display_name -Path $adm.ou `
             -AccountPassword $pw -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true
         if ($adm.deny_all_logon_hours) {
@@ -155,7 +192,7 @@ foreach ($pc in $config.laps_computers) {
         if ($legacy) {
             # Legacy LAPS stores the password in clear text; give it a believable value and expiry.
             [long]$expiry = (Get-Date).AddDays(21).ToFileTimeUtc()
-            Set-ADComputer -Identity $name -Replace @{ 'ms-Mcs-AdmPwd' = (New-RandomPassword 20); 'ms-Mcs-AdmPwdExpirationTime' = $expiry }
+            Set-ADComputer -Identity $name -Replace @{ 'ms-Mcs-AdmPwd' = (New-RandomLureString -Length 20); 'ms-Mcs-AdmPwdExpirationTime' = $expiry }
         }
         foreach ($a in $lapsAttrs) { Add-ReadAuditRule -DistinguishedName $c.DistinguishedName -AttributeGuid $a.Guid }
         $state.laps_computers += [ordered]@{

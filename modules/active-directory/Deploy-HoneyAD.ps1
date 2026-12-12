@@ -1,0 +1,175 @@
+#Requires -Version 5.1
+#Requires -Modules ActiveDirectory
+<#
+.SYNOPSIS
+    Creates decoy-kit Active Directory decoys: a Kerberoastable honey service
+    account, a honey admin account and a honey computer with an audited LAPS
+    password attribute.
+
+.DESCRIPTION
+    Reads build/infra/ad-decoys.json (written by `decoyctl generate`) and creates
+    each decoy. Writes ad-deployed.json with the objects' GUIDs, which
+    `decoyctl detections --ad-values` needs for the LAPS-read rule and which
+    Remove-HoneyAD.ps1 uses to clean up.
+
+    Decoys carry no marker attribute: nothing on the object says it is a decoy.
+    The deployed-state file is the only record, so store it with the register.
+
+    Run as a Domain Admin (or delegated rights on the target OUs) from a host with
+    RSAT AD tools. Use -WhatIf to preview.
+
+.PARAMETER ConfigPath
+    Path to ad-decoys.json.
+
+.PARAMETER StatePath
+    Where to write ad-deployed.json. Defaults next to ConfigPath.
+
+.EXAMPLE
+    .\Deploy-HoneyAD.ps1 -ConfigPath ..\..\build\infra\ad-decoys.json -WhatIf
+    .\Deploy-HoneyAD.ps1 -ConfigPath ..\..\build\infra\ad-decoys.json
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [Parameter(Mandatory = $true)][string]$ConfigPath,
+    [string]$StatePath
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Import-Module ActiveDirectory
+
+if (-not $StatePath) { $StatePath = Join-Path (Split-Path -Parent (Resolve-Path $ConfigPath)) 'ad-deployed.json' }
+$config = Get-Content -Raw -Path $ConfigPath | ConvertFrom-Json
+
+function New-RandomPassword([int]$Length = 64) {
+    $chars = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+'
+    $bytes = New-Object byte[] $Length
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+}
+
+function Get-SchemaGuid([string]$LdapDisplayName) {
+    $schemaNC = (Get-ADRootDSE).schemaNamingContext
+    $attr = Get-ADObject -SearchBase $schemaNC -LDAPFilter "(lDAPDisplayName=$LdapDisplayName)" -Properties schemaIDGUID
+    if ($attr) { return [guid]$attr.schemaIDGUID }
+    return $null
+}
+
+function Add-ReadAuditRule([string]$DistinguishedName, [guid]$AttributeGuid) {
+    # Audit every successful read of one attribute by Everyone (generates event 4662 on DCs
+    # when "Audit Directory Service Access" success auditing is enabled).
+    $everyone = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')
+    $rule = New-Object System.DirectoryServices.ActiveDirectoryAuditRule(
+        $everyone,
+        [System.DirectoryServices.ActiveDirectoryRights]::ReadProperty,
+        [System.Security.AccessControl.AuditFlags]::Success,
+        $AttributeGuid,
+        [System.DirectoryServices.ActiveDirectorySecurityInheritance]::None)
+    $acl = Get-Acl -Path "AD:\$DistinguishedName" -Audit
+    $acl.AddAuditRule($rule)
+    Set-Acl -Path "AD:\$DistinguishedName" -AclObject $acl
+}
+
+$state = [ordered]@{
+    deployed_at       = (Get-Date).ToUniversalTime().ToString('o')
+    domain            = (Get-ADDomain).DNSRoot
+    service_accounts  = @()
+    admins            = @()
+    laps_computers    = @()
+}
+
+# --- Honey service accounts (Kerberoasting) -----------------------------------
+foreach ($svc in $config.service_accounts) {
+    $sam = $svc.sam_account_name
+    if (Get-ADUser -Filter "SamAccountName -eq '$sam'" -ErrorAction SilentlyContinue) {
+        Write-Warning "$($svc.decoy_id): user $sam already exists, skipping"
+        continue
+    }
+    if ($PSCmdlet.ShouldProcess($sam, 'Create honey service account with SPN')) {
+        $pw = ConvertTo-SecureString (New-RandomPassword 64) -AsPlainText -Force
+        New-ADUser -Name $svc.display_name -SamAccountName $sam -Path $svc.ou -AccountPassword $pw `
+            -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true `
+            -Description $svc.description
+        Set-ADUser -Identity $sam -ServicePrincipalNames @{ Add = $svc.spn }
+        $u = Get-ADUser -Identity $sam -Properties objectGUID
+        $state.service_accounts += [ordered]@{
+            decoy_id = $svc.decoy_id; sam_account_name = $sam; spn = $svc.spn
+            object_guid = $u.objectGUID.ToString(); distinguished_name = $u.DistinguishedName
+        }
+        Write-Host "[+] $($svc.decoy_id) honey service account $sam with SPN $($svc.spn)"
+    }
+}
+
+# --- Honey admins --------------------------------------------------------------
+foreach ($adm in $config.admins) {
+    $sam = $adm.sam_account_name
+    if (Get-ADUser -Filter "SamAccountName -eq '$sam'" -ErrorAction SilentlyContinue) {
+        Write-Warning "$($adm.decoy_id): user $sam already exists, skipping"
+        continue
+    }
+    if ($PSCmdlet.ShouldProcess($sam, 'Create honey admin account')) {
+        $pw = ConvertTo-SecureString (New-RandomPassword 64) -AsPlainText -Force
+        New-ADUser -Name $adm.display_name -SamAccountName $sam -DisplayName $adm.display_name -Path $adm.ou `
+            -AccountPassword $pw -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true
+        if ($adm.deny_all_logon_hours) {
+            # 21 zero bytes = no permitted logon hours. Attempts still authenticate far enough to log events.
+            Set-ADUser -Identity $sam -Replace @{ logonHours = [byte[]](New-Object byte[] 21) }
+        }
+        $groupGuid = $null
+        if ($adm.group_name) {
+            $g = Get-ADGroup -Filter "Name -eq '$($adm.group_name)'" -ErrorAction SilentlyContinue
+            if (-not $g) {
+                # A group that sounds privileged but is granted nothing anywhere.
+                New-ADGroup -Name $adm.group_name -GroupScope Global -GroupCategory Security -Path $adm.ou
+                $g = Get-ADGroup -Identity $adm.group_name
+            }
+            Add-ADGroupMember -Identity $g -Members $sam
+            $groupGuid = $g.ObjectGUID.ToString()
+        }
+        $u = Get-ADUser -Identity $sam -Properties objectGUID
+        $state.admins += [ordered]@{
+            decoy_id = $adm.decoy_id; sam_account_name = $sam; object_guid = $u.objectGUID.ToString()
+            distinguished_name = $u.DistinguishedName; group_name = $adm.group_name; group_guid = $groupGuid
+        }
+        Write-Host "[+] $($adm.decoy_id) honey admin $sam (group: $($adm.group_name))"
+    }
+}
+
+# --- Honey computers with audited LAPS attribute ---------------------------------
+$lapsAttrs = @('ms-Mcs-AdmPwd', 'msLAPS-Password', 'msLAPS-EncryptedPassword') |
+    ForEach-Object { $g = Get-SchemaGuid $_; if ($g) { [pscustomobject]@{ Name = $_; Guid = $g } } }
+if (-not $lapsAttrs -and $config.laps_computers.Count -gt 0) {
+    Write-Warning 'No LAPS attributes found in the schema; honey computers will be created without a LAPS audit rule.'
+}
+
+foreach ($pc in $config.laps_computers) {
+    $name = $pc.computer_name
+    if (Get-ADComputer -Filter "Name -eq '$name'" -ErrorAction SilentlyContinue) {
+        Write-Warning "$($pc.decoy_id): computer $name already exists, skipping"
+        continue
+    }
+    if ($PSCmdlet.ShouldProcess($name, 'Create honey computer with LAPS read auditing')) {
+        New-ADComputer -Name $name -SamAccountName "$name`$" -Path $pc.ou -Enabled $true -Description $pc.description
+        $c = Get-ADComputer -Identity $name -Properties objectGUID
+        $legacy = $lapsAttrs | Where-Object { $_.Name -eq 'ms-Mcs-AdmPwd' }
+        if ($legacy) {
+            # Legacy LAPS stores the password in clear text; give it a believable value and expiry.
+            [long]$expiry = (Get-Date).AddDays(21).ToFileTimeUtc()
+            Set-ADComputer -Identity $name -Replace @{ 'ms-Mcs-AdmPwd' = (New-RandomPassword 20); 'ms-Mcs-AdmPwdExpirationTime' = $expiry }
+        }
+        foreach ($a in $lapsAttrs) { Add-ReadAuditRule -DistinguishedName $c.DistinguishedName -AttributeGuid $a.Guid }
+        $state.laps_computers += [ordered]@{
+            decoy_id = $pc.decoy_id; computer_name = $name; object_guid = $c.ObjectGUID.ToString()
+            distinguished_name = $c.DistinguishedName
+            audited_attributes = @($lapsAttrs | ForEach-Object { [ordered]@{ name = $_.Name; schema_guid = $_.Guid.ToString() } })
+        }
+        Write-Host "[+] $($pc.decoy_id) honey computer $name (audited: $((@($lapsAttrs).Name) -join ', '))"
+    }
+}
+
+if (-not $WhatIfPreference) {
+    $state | ConvertTo-Json -Depth 6 | Set-Content -Path $StatePath -Encoding UTF8
+    Write-Host "`nState written to $StatePath"
+    Write-Host 'Next: decoyctl detections --ad-values' $StatePath
+    Write-Host 'Then check the audit policy on all DCs (see modules/active-directory/README.md).'
+}

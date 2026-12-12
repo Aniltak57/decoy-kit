@@ -1,0 +1,40 @@
+# decoy-kit beacon on a single host.
+#
+#   cp ../../config/decoys.example.toml ../../config/decoys.toml   # then edit
+#   cp env.example .env                                            # then fill in secrets
+#   docker compose up -d --build
+#
+# In decoys.toml set the jsonl sink path to /var/log/decoy-kit/events.jsonl and
+# health_path to the same value as DECOYKIT_HEALTH_PATH below.
+
+services:
+  beacon:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: decoy-kit-beacon:0.1.0
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ../../config/decoys.toml:/etc/decoy-kit/decoys.toml:ro
+      - decoy-logs:/var/log/decoy-kit
+    ports:
+      - "127.0.0.1:8080:8080"     # front with nginx / your WAF for TLS and canary-route proxying
+      # - "53:5353/udp"           # uncomment when beacon.dns.enabled = true and the zone is delegated here
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  decoy-logs:

@@ -1,0 +1,235 @@
+# decoy-kit example configuration
+#
+# Copy to config/decoys.toml and edit. Every decoy listed here is generated,
+# registered and covered by detections. Keep the real file out of public
+# repositories: it describes where your decoys live.
+#
+# Secrets are never stored in this file. Each *_env key names an environment
+# variable that holds the value.
+
+[organisation]
+name = "Example Corp"
+# HMAC secret used to derive token IDs. Changing it invalidates every token.
+token_secret_env = "DECOYKIT_TOKEN_SECRET"
+
+[beacon]
+# Public base URL that tokens call home to. It must reach the beacon service,
+# directly or through a reverse proxy. Pick a dull, believable hostname.
+public_base_url = "https://assets-legacy.example.com"
+listen_host = "0.0.0.0"
+http_port = 8080
+# X-Forwarded-For is trusted only from these addresses (your reverse proxy).
+# With the Docker Compose setup, add the Docker bridge range, e.g. "172.16.0.0/12".
+trusted_proxies = ["127.0.0.1"]
+# Health endpoint for monitoring. Make it unguessable; it never raises alerts.
+health_path = "/_hc-change-me"
+max_body_bytes = 65536
+# Requests carrying header X-Decoy-Test with this secret are flagged test=true.
+test_header_secret_env = "DECOYKIT_TEST_SECRET"
+# API key expected in header X-Decoy-Key on /hook/<name> (cloud push events).
+hook_api_key_env = "DECOYKIT_HOOK_KEY"
+# Record requests that match no decoy (internet noise) in the local log only.
+log_unmatched = true
+# Server header returned on every response.
+server_header = "nginx"
+
+[beacon.dns]
+# DNS tokens need a zone delegated (NS record) to the beacon host. Without the
+# delegation the listener simply receives nothing; set false to turn it off.
+enabled = true
+zone = "t.example.com"
+listen_host = "0.0.0.0"
+listen_port = 5353
+answer_ip = "127.0.0.1"
+
+[beacon.tarpit]
+min_delay_seconds = 5
+max_delay_seconds = 10
+max_concurrent_per_ip = 4
+max_concurrent_total = 64
+
+[alerting]
+# Remote sinks get at most one alert per (decoy, source IP) in this window.
+# The local JSONL log always records every event.
+suppress_seconds = 300
+
+# ---------------------------------------------------------------- sinks ----
+
+[[sinks]]
+type = "jsonl"
+path = "./var/events.jsonl"
+
+[[sinks]]
+type = "syslog"
+enabled = false
+host = "siem.example.local"
+port = 514
+protocol = "udp"          # udp | tcp
+
+[[sinks]]
+type = "splunk_hec"
+enabled = false
+url = "https://splunk.example.local:8088/services/collector/event"
+token_env = "SPLUNK_HEC_TOKEN"
+index = "deception"
+verify_tls = true
+
+[[sinks]]
+type = "webhook"
+enabled = false
+url = "https://soar.example.local/hooks/decoy"
+header_name = "Authorization"
+header_value_env = "SOAR_WEBHOOK_AUTH"
+
+# --------------------------------------------------------------- decoys ----
+# Common fields: id, type, owner, placement (where it is planted), notes.
+
+# Code layer --------------------------------------------------------------
+
+[[decoys]]
+id = "D01"
+type = "credential_file"
+owner = "Cloud platform"
+placement = "Decoy .env and config.bak in 2-3 internal repos; one CI/CD variable"
+# Formats to generate: env, aws_credentials, appsettings_json, ini
+formats = ["env", "aws_credentials", "appsettings_json", "ini"]
+# Decoys whose credentials are embedded (from Terraform outputs).
+embeds = ["D02", "D04"]
+
+[[decoys]]
+id = "D02"
+type = "aws_iam_key"
+owner = "Cloud platform"
+placement = "Isolated decoy AWS account; key planted via D01 and D03"
+user_name = "svc-terraform-legacy"
+hook_name = "aws-honey-key"
+
+[[decoys]]
+id = "D03"
+type = "canary_repo"
+owner = "AppSec"
+placement = "Internal Git organisation"
+repo_name = "infra-terraform-legacy"
+months_of_history = 18
+authors = ["Priya Natarajan <priya.n@example.com>", "Tom Walsh <t.walsh@example.com>"]
+embeds = ["D02", "D04"]
+
+# Cloud layer -------------------------------------------------------------
+
+[[decoys]]
+id = "D04"
+type = "azure_service_principal"
+owner = "IAM"
+placement = "Entra ID tenant; secret planted via D01 and D03"
+display_name = "svc-backup-sync-legacy"
+
+[[decoys]]
+id = "D05"
+type = "azure_kv_secret"
+owner = "Cloud platform"
+placement = "Two production key vaults"
+secret_name = "prod-sql-sa-password"
+vaults = [
+  { name = "kv-prod-core", resource_group = "rg-prod-core" },
+  { name = "kv-prod-data", resource_group = "rg-prod-data" },
+]
+
+[[decoys]]
+id = "D06"
+type = "aws_secret"
+owner = "Cloud platform"
+placement = "Secrets Manager in each production AWS account"
+secret_name = "prod/sql/sa-password"
+hook_name = "aws-honey-secret"
+
+# Data layer --------------------------------------------------------------
+
+[[decoys]]
+id = "D07"
+type = "docx_token"
+owner = "SOC"
+placement = "IT file share and wiki attachments"
+filename = "VPN-config-2025.docx"
+title = "VPN configuration - legacy gateway"
+
+[[decoys]]
+id = "D08"
+type = "url_token"
+owner = "SOC"
+placement = "Wiki page 'Break-glass procedures'"
+label = "wiki-break-glass"
+# Path suffix appended after the token, to look like a real asset.
+suffix = "/runbook.pdf"
+
+[[decoys]]
+id = "D09"
+type = "dns_token"
+owner = "SOC"
+placement = "Database host in D01 connection strings"
+label = "db-replica-01"
+
+[[decoys]]
+id = "D10"
+type = "fake_win_data"
+owner = "Data owner"
+placement = "Share \\\\fs01\\finance\\exports and bucket customer-exports-archive"
+filename = "customer_export_full.csv"
+rows = 5000
+canary_rows = 20
+canary_domain = "example-canary.com"
+
+# Web layer ---------------------------------------------------------------
+
+[[decoys]]
+id = "D11"
+type = "web_route"
+owner = "AppSec"
+placement = "Proxied from www.example.com and portal.example.com"
+paths = ["/admin-legacy", "/admin-legacy/login"]
+style = "login"           # login | unauthorized
+product_name = "Legacy Admin Console"
+
+[[decoys]]
+id = "D12"
+type = "api_decoy"
+owner = "AppSec"
+placement = "Listed in the public OpenAPI spec of api.example.com"
+path = "/api/v1/internal/export"
+method = "GET"
+tarpit = true
+
+[[decoys]]
+id = "D13"
+type = "honeypot_portal"
+owner = "SOC"
+placement = "Exposed host admin-portal-legacy.example.com"
+product_name = "Web Publishing Portal"
+
+# Identity layer ----------------------------------------------------------
+
+[[decoys]]
+id = "D14"
+type = "ad_service_account"
+owner = "IT / AD team"
+placement = "OU=Service Accounts,DC=corp,DC=example,DC=com"
+sam_account_name = "svc-backup-sql"
+spn = "MSSQLSvc/sql-bkp-01.corp.example.com:1433"
+ou = "OU=Service Accounts,DC=corp,DC=example,DC=com"
+
+[[decoys]]
+id = "D15"
+type = "ad_admin"
+owner = "IT / AD team"
+placement = "OU=Admins,DC=corp,DC=example,DC=com"
+sam_account_name = "adm-jkeller"
+display_name = "Jonas Keller (Admin)"
+group_name = "SQL-Admins-Legacy"
+ou = "OU=Admins,DC=corp,DC=example,DC=com"
+
+[[decoys]]
+id = "D16"
+type = "ad_laps_computer"
+owner = "IT / AD team"
+placement = "OU=Servers,DC=corp,DC=example,DC=com"
+computer_name = "SRV-BKP-02"
+ou = "OU=Servers,DC=corp,DC=example,DC=com"

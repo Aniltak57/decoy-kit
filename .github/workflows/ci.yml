@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]" pyyaml
+      - run: ruff check src tests
+      - run: pytest -q
+      - name: End-to-end smoke test
+        env:
+          DECOYKIT_TOKEN_SECRET: ci-only-token-secret-0123456789
+          DECOYKIT_TEST_SECRET: ci-only-test-marker
+          DECOYKIT_HOOK_KEY: ci-only-hook-key
+        run: |
+          sed -e 's#path = "./var/events.jsonl"#path = "/tmp/events.jsonl"#' \
+              -e 's/min_delay_seconds = 5/min_delay_seconds = 0.1/' \
+              -e 's/max_delay_seconds = 10/max_delay_seconds = 0.2/' \
+              config/decoys.example.toml > /tmp/decoys.toml
+          decoyctl -c /tmp/decoys.toml validate
+          decoyctl -c /tmp/decoys.toml generate -o /tmp/build
+          decoyctl -c /tmp/decoys.toml detections -o /tmp/build/detections
+          decoyctl -c /tmp/decoys.toml beacon &
+          sleep 2
+          decoyctl -c /tmp/decoys.toml test --events-file /tmp/events.jsonl
+
+  terraform:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        module: [aws/honey-iam-key, aws/honey-secret, azure/honey-identity, azure/sentinel-rules]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: fmt
+        run: terraform -chdir=modules/${{ matrix.module }} fmt -check -diff
+      - name: validate
+        run: |
+          terraform -chdir=modules/${{ matrix.module }} init -backend=false -input=false
+          terraform -chdir=modules/${{ matrix.module }} validate
+
+  powershell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse and analyse AD scripts
+        shell: pwsh
+        run: |
+          $errors = 0
+          foreach ($f in Get-ChildItem modules/active-directory/*.ps1) {
+            $tokens = $null; $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors) { $parseErrors | ForEach-Object { Write-Error "$($f.Name): $_" }; $errors++ }
+          }
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $findings = Invoke-ScriptAnalyzer -Path modules/active-directory -Severity Error
+          $findings | Format-Table -AutoSize
+          if ($errors -or $findings) { exit 1 }
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/docker/Dockerfile -t decoy-kit-beacon:ci .

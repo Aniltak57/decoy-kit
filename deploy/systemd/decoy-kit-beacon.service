@@ -1,0 +1,45 @@
+# Run the beacon without containers.
+#
+#   sudo useradd --system --home /opt/decoy-kit --shell /usr/sbin/nologin decoykit
+#   sudo python3 -m venv /opt/decoy-kit/venv && sudo /opt/decoy-kit/venv/bin/pip install /path/to/decoy-kit
+#   sudo install -d -o decoykit /var/log/decoy-kit /etc/decoy-kit
+#   sudo cp config/decoys.toml /etc/decoy-kit/ && sudo cp deploy/systemd/beacon.env.example /etc/decoy-kit/beacon.env
+#   sudo chmod 600 /etc/decoy-kit/beacon.env
+#   sudo cp deploy/systemd/decoy-kit-beacon.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now decoy-kit-beacon
+
+[Unit]
+Description=decoy-kit beacon (deception tokens, canary routes, tarpits)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=decoykit
+EnvironmentFile=/etc/decoy-kit/beacon.env
+ExecStart=/opt/decoy-kit/venv/bin/decoyctl -c /etc/decoy-kit/decoys.toml beacon
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/log/decoy-kit
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# To serve DNS on port 53 directly, instead of redirecting 53 -> 5353 with the firewall:
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

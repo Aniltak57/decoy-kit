@@ -1,0 +1,23 @@
+# Generated artifacts, tokens and outputs: never commit these.
+build/
+var/
+config/decoys.toml
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.auto.tfvars.json
+tf-outputs/
+ad-deployed.json
+.env
+deploy/docker/.env
+deploy/systemd/beacon.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/

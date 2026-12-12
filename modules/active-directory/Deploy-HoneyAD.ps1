@@ -46,16 +46,27 @@ $script:PasswordAlphabet = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstu
 function Get-RandomCharArray([int]$Length) {
     # Cryptographically random characters drawn from $script:PasswordAlphabet.
     # Returns a char[]; callers clear it once they have consumed it.
-    $bytes = New-Object byte[] $Length
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    #
+    # Rejection sampling keeps the draw uniform. Taking $byte % $n directly would
+    # favour the first (256 % $n) characters, because 256 is not a whole multiple
+    # of $n: with 69 characters those first 49 come up 4 times per 256 bytes
+    # against 3 for the other 20, a 33% bias. Bytes landing at or above the
+    # largest whole multiple of $n are discarded and redrawn instead.
+    $n = $script:PasswordAlphabet.Length
+    if ($n -lt 2 -or $n -gt 256) { throw "PasswordAlphabet must hold 2-256 characters (it has $n)." }
+    $limit = 256 - (256 % $n)
+
     $chars = New-Object char[] $Length
+    $draw = New-Object byte[] 1
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try {
         for ($i = 0; $i -lt $Length; $i++) {
-            $chars[$i] = $script:PasswordAlphabet[$bytes[$i] % $script:PasswordAlphabet.Length]
+            do { $rng.GetBytes($draw) } while ($draw[0] -ge $limit)
+            $chars[$i] = $script:PasswordAlphabet[$draw[0] % $n]
         }
     } finally {
-        [array]::Clear($bytes, 0, $bytes.Length)
+        [array]::Clear($draw, 0, $draw.Length)
+        $rng.Dispose()
     }
     return ,$chars
 }
